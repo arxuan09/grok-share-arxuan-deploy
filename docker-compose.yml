@@ -1,0 +1,82 @@
+# grok-share-arxuan 部署文件。
+# 不需要修改这个文件：所有配置都在同目录的 .env 里（模板见 .env.example）。
+# 审计接口（用户中心）部署后在管理台「设置 → 审计接口」配置。
+# MySQL / Redis 默认用下面自带的两个容器；要用外部的、不启动自带实例，
+# 见 README「使用外部 MySQL / Redis」。
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: grok-share-arxuan-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      # 自带 MySQL 只建 root 账号，密码和库名取 .env 的 MYSQL_PASSWORD / MYSQL_DATABASE。
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-grok123}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-grok}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mysqladmin ping -h 127.0.0.1 -uroot -p"$$MYSQL_ROOT_PASSWORD" --silent
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: grok-share-arxuan-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    # .env 设了 REDIS_PASSWORD 时自带 Redis 开启密码认证。
+    command:
+      - sh
+      - -c
+      - 'if [ -n "$$REDIS_PASSWORD" ]; then exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi'
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$REDIS_PASSWORD" ]; then redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping; else redis-cli ping; fi | grep -q PONG'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  grok-share-arxuan:
+    image: ${GROK_IMAGE:-arxuan09/grok-share-arxuan:latest}
+    container_name: grok-share-arxuan
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      LICENSE_KEY: ${LICENSE_KEY:?请先在 .env 里填写 LICENSE_KEY（或运行 ./install.sh）}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      GROK_GATEWAY_ADDR: 0.0.0.0:18081
+      DB_HOST: ${MYSQL_HOST:-mysql}
+      DB_PORT: ${MYSQL_PORT:-3306}
+      DB_USER: ${MYSQL_USER:-root}
+      DB_PASSWORD: ${MYSQL_PASSWORD:-grok123}
+      DB_NAME: ${MYSQL_DATABASE:-grok}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_DB: ${REDIS_DB:-0}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${GATEWAY_PORT:-18081}:18081"
+    volumes:
+      # 快捷菜单脚本：改同目录的 groklist.js 后刷新页面即生效，不用重启
+      - ./groklist.js:/app/web/js/groklist.js:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18081/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12

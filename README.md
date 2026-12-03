@@ -1,0 +1,462 @@
+# grok-share-arxuan 部署文档
+
+Grok 号池共享网关。部署后用户通过你的业务系统登录、选车，直接使用 grok.com 网页版；你只需要准备授权码、Grok 账号，以及（正式运营时）审计接口。
+
+- [部署](#部署)：一键脚本 / Docker Compose 两种方式
+  - [用域名 + HTTPS 访问（反向代理配置）](#用域名--https-访问反向代理配置)：**一直转圈、提示连接丢失的看这里**
+- [配置说明（.env）](#配置说明env)
+- [使用外部 MySQL / Redis](#使用外部-mysql--redis不启动自带实例)
+- [更新](#更新)
+- [添加 Grok 账号](#添加-grok-账号)
+- [用户怎么用：选车、换车、对话跟着人走](#用户怎么用选车换车对话跟着人走)
+- [对接你的用户中心（审计接口）](#对接你的用户中心审计接口)
+- [业务系统对接](#业务系统对接)
+- [自定义快捷菜单（groklist.js）](#自定义快捷菜单groklistjs)
+- [管理接口（可选）](#管理接口可选)
+- [常见问题](#常见问题)
+
+**部署要求**：Linux 服务器、Docker 20.10+、Docker Compose v2（`docker compose` 命令）、能访问 grok.com（服务器在国内的话，在管理台「代理池」给账号配代理）。
+
+**授权**：和 gemini-share-arxuan **共用同一个授权码**。同一台服务器上两个都部署时，填同一个 `LICENSE_KEY` 即可。
+
+---
+
+## 部署
+
+两种方式效果一样，选一种即可。所有配置都在 `.env` 文件里，**`docker-compose.yml` 不需要修改**。
+
+### 方式一：一键部署脚本（推荐）
+
+```bash
+git clone https://github.com/arxuan09/grok-share-arxuan-deploy.git
+cd grok-share-arxuan-deploy
+./install.sh
+```
+
+脚本会：
+
+1. 检查 Docker / Docker Compose；
+2. 生成 `.env`，引导你填写授权码、后台密码（可选）和端口；
+3. 准备数据目录、拉取镜像、启动；
+4. 等网关和授权校验就绪后，打印管理台地址。
+
+也可以免交互部署，把配置写在命令前面：
+
+```bash
+LICENSE_KEY=你的授权码 ADMIN_PASSWORD=后台密码 GATEWAY_PORT=18081 ./install.sh
+```
+
+`install.sh` 可以重复运行：已有的 `.env` 不会被覆盖，数据不会丢。改完 `.env` 后再跑一次就会按新配置重启。
+
+### 方式二：Docker Compose
+
+```bash
+git clone https://github.com/arxuan09/grok-share-arxuan-deploy.git
+cd grok-share-arxuan-deploy
+cp .env.example .env
+vim .env                 # 填 LICENSE_KEY；可选：后台密码、端口
+docker compose up -d
+```
+
+启动后检查：
+
+```bash
+docker compose ps                                # 三个容器都应是 healthy
+docker compose logs -f grok-share-arxuan         # 看日志，出现 license check: ok 即授权通过
+```
+
+### 部署完成后
+
+1. 浏览器打开 `http://服务器IP:18081/admin/`，用后台密码登录管理台（没设置 `ADMIN_PASSWORD` 时就是授权码）；
+2. 「设置 → 审计接口」填写你的用户中心接口（见[对接你的用户中心](#对接你的用户中心审计接口)），保存立即生效；
+3. 「账号池」添加 Grok 账号（**号池默认是空的**，见[添加 Grok 账号](#添加-grok-账号)）；
+4. 服务器在国内或者想让每个号走不同出口的，在「代理池」添加代理，再分配给账号。
+
+### 用域名 + HTTPS 访问（反向代理配置）
+
+正式使用时，在网关前面加一层反向代理（nginx、宝塔、Nginx Proxy Manager、Caddy 等），把你的域名转发到 `127.0.0.1:端口`，HTTPS 证书配在反向代理上。
+
+**grok 网页版聊天走 WebSocket，反向代理必须支持 WebSocket**，否则进得去页面、发消息却一直转圈，或者提示「连接丢失」。另外：
+
+- **关闭缓冲**：回复是一边生成一边传回来的，反代缓冲会让回复卡住、最后才整段出来；
+- **加长超时**：WebSocket 连接会一直保持，长回复、生图也要较久；
+- **传 `X-Forwarded-Proto`**：网关据此给登录 cookie 加 `Secure`；
+- **调大缓冲区**：grok 页面的响应头较大，nginx 默认 4K–8K 可能放不下而返回 502。
+
+**nginx / 宝塔**：宝塔在「网站 → 设置 → 反向代理 → 配置文件」里改。
+
+先在 `http { }` 段（宝塔：「软件商店 → nginx → 设置 → 配置修改」）加一次：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+站点里：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18081;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_set_header Upgrade $http_upgrade;          # 必须：WebSocket
+    proxy_set_header Connection $connection_upgrade;
+
+    proxy_buffer_size 64k;                           # 防止进入 grok 页面 502
+    proxy_buffers 8 64k;
+    proxy_busy_buffers_size 128k;
+
+    proxy_buffering off;                             # 回复流式输出
+    proxy_request_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    client_max_body_size 50m;                        # 上传图片 / 文件
+}
+```
+
+**Nginx Proxy Manager**：Proxy Host → Details 里打开 **Websockets Support**；再到 **Advanced** 选项卡，把下面几行填进 Custom Nginx Configuration：
+
+```nginx
+proxy_buffer_size 64k;
+proxy_buffers 8 64k;
+proxy_busy_buffers_size 128k;
+proxy_buffering off;
+proxy_read_timeout 3600s;
+proxy_send_timeout 3600s;
+client_max_body_size 50m;
+```
+
+**套了好几层反代的**（比如 Nginx Proxy Manager → 宝塔 nginx → 网关）：**每一层都要配 WebSocket 和上面这些项**。
+
+**Caddy** 自动支持 WebSocket，只需要关闭缓冲：
+
+```
+你的域名 {
+    reverse_proxy 127.0.0.1:18081 {
+        flush_interval -1
+    }
+}
+```
+
+正式运营一定要用 HTTPS：用户靠 cookie 保持登录，HTTP 下 cookie 可能被截获。
+
+---
+
+## 配置说明（.env）
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `LICENSE_KEY` | 是 | 授权码（和 gemini-share-arxuan 是同一个） |
+| `ADMIN_PASSWORD` | 否 | 管理台 `/admin/` 的登录密码。不填就用授权码；填了就只能用它登录，授权码不再能进后台 |
+| `GATEWAY_PORT` | 否 | 对外端口，默认 `18081` |
+
+数据库（默认用部署自带的 MySQL / Redis 容器，一般不用改）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MYSQL_HOST` | `mysql` | MySQL 地址。`mysql` 即自带容器；用外部 MySQL 时填它的地址 |
+| `MYSQL_PORT` | `3306` | |
+| `MYSQL_USER` | `root` | 自带 MySQL 只支持 `root` |
+| `MYSQL_PASSWORD` | `grok123` | 用自带 MySQL 时，只在第一次初始化（`data/mysql` 为空）时生效，之后**不要再改** |
+| `MYSQL_DATABASE` | `grok` | 库名。用外部 MySQL 时需要提前建好 |
+| `REDIS_HOST` | `redis` | Redis 地址。`redis` 即自带容器 |
+| `REDIS_PORT` | `6379` | |
+| `REDIS_PASSWORD` | 空 | Redis 密码。用自带 Redis 时，填了会自动开启密码认证 |
+| `REDIS_DB` | `0` | Redis 库编号（0–15）。同一个 Redis 上还放着别的网关（比如 gemini-share-arxuan）时用不同编号隔开 |
+
+数据库密码不要包含 `@`、`/`、`:` 这类特殊字符。
+
+修改后执行 `docker compose up -d`（或再跑一次 `./install.sh`）生效。
+
+**审计接口、健康检查间隔、对话记录保留天数、虚拟车、TLS 指纹等都不在 `.env` 里**，在管理台「设置」里改，保存立即生效、无需重启：
+
+- 审计接口 `OAuth` 和 `Limit` 必须**同时填写**（正式运营）或**同时留空**（本地测试模式），`Notify` 可选；
+- 还没填的时候是**本地测试模式**：不对接外部用户中心，改用管理台「测试用户」页建号登录，按模型限制每日次数。只用于联调测试，不要用于正式运营。
+
+### 使用外部 MySQL / Redis（不启动自带实例）
+
+默认会启动自带的 MySQL 和 Redis 容器。已经有自己的 MySQL / Redis 时，可以改成连外部的，并且不再启动自带的实例（可以只换其中一个）。
+
+**1. 准备外部服务**
+
+- MySQL 8：提前建好库，账号要有这个库的全部权限（网关启动时会自动建表）：
+
+  ```sql
+  CREATE DATABASE grok CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  ```
+
+- Redis 6 及以上：确定要用的库编号（`REDIS_DB`，0–15），别和同一个 Redis 上的其他网关重复。
+
+**2. 改 `.env`**
+
+填 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`，以及 `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB`。
+
+网关跑在容器里：外部服务在同一台服务器上时，`HOST` 要填服务器的内网 IP，**不能填 `127.0.0.1` / `localhost`**；对应的 MySQL / Redis 也要监听这个 IP，并允许 Docker 网段（通常是 `172.16.0.0/12`）连接。
+
+**3. 改 `docker-compose.yml`，去掉不用的自带服务**
+
+- 用外部 MySQL：删掉整段 `mysql:` 服务，以及 `grok-share-arxuan` 下 `depends_on` 里的 `mysql` 那一项；
+- 用外部 Redis：删掉整段 `redis:` 服务，以及 `depends_on` 里的 `redis` 那一项；
+- 两个都用外部：两段服务都删掉，`depends_on` 整个删掉。
+
+**4. 启动**
+
+```bash
+docker compose up -d --remove-orphans     # --remove-orphans 会停掉并删除之前启动过的自带容器
+docker compose logs --tail 50 grok-share-arxuan    # 没有 database / redis 报错即连接成功
+```
+
+**之前用自带数据库跑过、要把数据搬过去**
+
+- MySQL（账号、对话记录、设置都在这里）：先导出再导入外部库：
+
+  ```bash
+  docker exec grok-share-arxuan-mysql mysqldump -uroot -p<原 MYSQL_PASSWORD> --single-transaction grok > grok.sql
+  mysql -h <外部地址> -u <用户> -p <库名> < grok.sql
+  ```
+
+- Redis 可以不迁移：里面只有登录会话和临时状态，用户重新登录一次即可。
+
+**以后更新**
+
+因为本地改过 `docker-compose.yml`，`git pull` 前先暂存本地修改：
+
+```bash
+git stash && git pull && git stash pop && ./update.sh
+```
+
+---
+
+## 更新
+
+```bash
+cd 部署目录
+git pull
+./update.sh
+```
+
+`update.sh` 只拉取并重建网关容器，不动 MySQL / Redis；新容器起来后自动删除本产品的旧镜像，不碰这台机器上的其它镜像。新版本启动失败时旧镜像还在，可以回滚。数据都在 `data/` 目录里，更新不会丢。
+
+改过 `groklist.js` 的，`git pull` 冲突时先 `git stash`，拉完再 `git stash pop` 合并自己的改动。
+
+---
+
+## 添加 Grok 账号
+
+推荐在管理台「账号池」里操作。
+
+### Cookie 怎么取
+
+在浏览器里登录 grok.com，用开发者工具或 Cookie 导出插件，复制 **grok.com 页面的完整 Cookie**（`名字=值; 名字=值; …` 这种整串）直接粘进去即可。
+
+- 网关只保留其中的 `sso`、`sso-rw`、`x-userid`，设备 ID、统计类 cookie 会自动丢掉，不用手动挑；
+- 只粘 `sso` 的值也可以，但带上 `x-userid` 能更准确地识别是不是同一个号。
+
+### 添加 / 批量导入
+
+- 「添加账号」：粘一个号的 Cookie，选账号类型（Free / SuperGrok / Heavy）；
+- 「批量导入」：**一行一个号**，可以统一指定类型、代理；
+- **自动去重**：已经在号池里的号（按 `x-userid` / sso 识别）只更新 Cookie 并重新启用，不会重复添加。号掉线了，重新导出 Cookie 再导入一次即可。
+
+### 测活和额度
+
+网关定时检查每个号（间隔在「设置」里改，也可以在列表里手动「测活」），失效的号自动停用，并记录额度：
+
+- 免费号按次数：Auto / Fast / Expert 各自的剩余次数；
+- SuperGrok / Heavy 是每周总额度池，显示「周额度 剩余 xx%」，鼠标悬停可以看重置时间。
+
+用户的选车页按剩余额度显示每辆车的余量百分比。
+
+### 代理池
+
+「代理池」集中维护代理（http / https / socks5），可以给账号绑定、智能分配（挑最空闲的健康代理）或批量分配，网关定时测活并显示出口 IP。删除代理时绑定它的账号会自动改挂。
+
+---
+
+## 用户怎么用：选车、换车、对话跟着人走
+
+- 用户登录后在选车页选一辆车（一个 Grok 账号），之后就是正常的 grok.com；
+- 页面右侧的快捷菜单可以换车、返回选车、导出对话（Markdown / PDF）、切换主题；
+- **对话记录跟着人走**：侧栏里是用户自己在所有车上的对话，换了车也都在，同一辆车上的其他用户看不到；
+- **换车权在用户手里**：打开一段在别的车上的对话时不会自动换车，顶部会提示：
+  - 「切到 X 号车」：切回那辆车继续聊；
+  - 「搬到当前车继续」：把这段对话搬到当前车上接着聊，内容、思考过程、搜索来源、生成的图片都会带过去（**用户上传的附件带不过去**），旧链接会自动跳到新对话；
+  - 原来那辆车已经不可用（号删了、失效了）时：「在当前车新开对话继续」，新对话会带上之前的聊天内容作为上下文。
+- 共享账号的隐私保护：账号级的入口（照片库、项目、连接应用、账号菜单等）对用户隐藏，grok 的记忆 / 个性化强制关闭，同车用户互相看不到对话。
+
+---
+
+## 对接你的用户中心（审计接口）
+
+你需要实现两个（可选三个）HTTP 接口，网关在用户登录、发消息前、对话开始生成时分别调用。**协议和 gemini-share-arxuan 一致**，两边可以共用同一个用户中心，只是模型名不同（见[模型名](#模型名)）。
+
+| 名词 | 含义 |
+| --- | --- |
+| **userToken** | 你的业务系统签发给最终用户的凭证。网关不签发也不解析，只转给你的接口验证 |
+| **user_id** | OAuth 接口返回的稳定用户标识，网关用它区分用户、记录对话归属 |
+| **车 / 账号** | 号池里的一个 Grok 账号 |
+
+### OAuth：验证 userToken
+
+**调用时机**：用户在登录页提交 userToken，或打开一键登录链接时。
+
+```
+POST <OAuth 地址>
+Content-Type: application/x-www-form-urlencoded       ← 注意是 form 编码，不是 JSON
+
+userToken=<用户提交的 token 原文>
+```
+
+期望响应（HTTP 200）：
+
+```jsonc
+{
+  "code": 1,                       // 1 = 成功，其他 = 拒绝登录
+  "user_id": "u_42",               // 必填，稳定的用户标识
+  "email": "alice@example.com"     // 可选，会展示在管理台
+}
+```
+
+- `code=1` 且 `user_id` 非空 → 登录成功，会话有效期 30 天；
+- 其他情况 → 登录失败。
+
+### Limit：发消息前准入 / 限速
+
+**调用时机**：用户每次发送消息前。**同步阻塞**：不放行，消息就不会发给 grok。
+
+```
+POST <Limit 地址>
+Authorization: Bearer <userToken 原文>
+Content-Type: application/json
+
+{
+  "action": "next",
+  "model": "grok-fast",            // 本轮使用的模型名，见下表
+  "messages": [
+    { "content": { "parts": ["用户这条消息的纯文本"] } }
+  ]
+}
+```
+
+放行 / 拒绝：
+
+- HTTP 200 且 `{"status": "approved"}` → 放行；
+- HTTP 200 且 `status` 是其他值 → 拒绝（和 gemini 的协议一样）；
+- 非 200 → 拒绝；
+- 拒绝时把原因放在 `error`（或 `message` / `detail` / `msg`）里，**会作为一条回复显示给用户**，例如：
+
+```jsonc
+{ "status": "rejected", "error": "今日 grok-expert 次数已用完" }
+```
+
+典型实现：按 `user_id` + `model` 查今日已用次数，检查是否超限、关键词、并发，然后返回 `approved` 或拒绝原因。
+
+### Notify：开始生成时计次（可选）
+
+**调用时机**：grok 开始生成回复时（用户中途停止也算一次），异步调用。不配置就不会调用。
+
+请求格式和 Limit 完全一样，期望 HTTP 200。返回错误只记日志，不影响用户。
+
+### 模型名
+
+| `model` | 对应 grok 网页版的模式 |
+| --- | --- |
+| `grok-auto` | Auto（没识别出模式时也按它） |
+| `grok-fast` | Fast |
+| `grok-expert` | Expert |
+| `grok-heavy` | Heavy（只有 Heavy 账号有） |
+
+以管理台「模型说明」页为准。限速服务里没有为某个模型名配置额度的话，等于对这个模型不限速。
+
+---
+
+## 业务系统对接
+
+### 一键登录
+
+```
+GET /codetoken?logintoken=<userToken>&car=<车号>
+```
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `logintoken` | 是 | 同 OAuth 里的 userToken |
+| `car` | 否 | 车号（管理台账号列表里的车号，或虚拟车号）。可用时登录后直接进 grok，否则进选车页 |
+| `shareUrl` | 否 | 登录失败时提示页跳回的地址，必须和用户来的网站同域名 |
+
+登录失败（OAuth 拒绝或服务不可用）时不会出现输入框，而是显示一个提示页，几秒后自动跳回用户来的网站（来源网站首页；带了同域名的 `shareUrl` 就跳它）。
+
+用法：你的业务后台拼好链接发给用户，例如 `https://你的域名/codetoken?logintoken=eyJhbGc...&car=a1b2c3d4`。
+
+---
+
+## 自定义快捷菜单（groklist.js）
+
+部署目录里的 `groklist.js` 是注入到 grok 页面的悬浮快捷菜单（换车、返回选车、返回首页、导出对话、主题切换）。文件顶部是配置区，可以改菜单项开关、文案、跳转地址等。
+
+它通过 `docker-compose.yml` 挂载进容器，**改完保存、刷新页面即生效**，不用重启。
+
+---
+
+## 管理接口（可选）
+
+> 大多数情况下不需要：管理台 `/admin/` 已经覆盖全部操作。下面只给想把管理操作集成进自己系统的场景参考。
+
+全部是 `POST /admin/<资源>/<动作>`，参数放 JSON body。先用后台密码换一个管理会话（7 天有效），之后带在请求头里：
+
+```
+POST /admin/login    {"password": "<后台密码>"}     → data.token
+
+Authorization: Bearer <token>
+```
+
+常用接口：
+
+```
+POST /admin/accounts/list                                     # 账号列表（含额度）
+POST /admin/accounts/import   {"text": "一行一个 Cookie", "account_type": "super"}   # 批量导入（自动去重）
+POST /admin/accounts/check    {"id": "..."}                  # 立即测活
+POST /admin/accounts/delete   {"id": "..."}
+POST /admin/conversations/list  {"q": "关键词", "owner": "user_id", "limit": 50, "offset": 0}
+POST /admin/conversations/get   {"id": "..."}                # 对话详情，含每条消息
+POST /admin/license/status                                    # 授权状态
+```
+
+---
+
+## 常见问题
+
+**所有页面都返回 503**
+授权校验没通过。管理台 `/admin/` 在授权未通过时仍然能登录，「授权」页会显示原因和这台服务器的出口 IP。确认 `.env` 里的 `LICENSE_KEY` 正确、出口 IP 已授权；也可以看日志：`docker compose logs grok-share-arxuan | grep -i license`。
+
+**进得去 grok 页面，发消息一直转圈 / 提示连接丢失**
+反向代理没开 WebSocket，按[反向代理配置](#用域名--https-访问反向代理配置)加上 `Upgrade` / `Connection` 两行（Nginx Proxy Manager 打开 Websockets Support）；套了好几层反代的每一层都要加。
+
+**一进入 grok 页面就 502**
+反向代理缓冲区太小，按反向代理配置调大 `proxy_buffer_size` 等几项。
+
+**回复卡住、最后才整段出来**
+反向代理没有关闭缓冲（`proxy_buffering off`）。
+
+**账号被自动停用**
+测活发现 Cookie 失效或号被封。重新登录 grok.com、导出 Cookie，用「批量导入」粘进去即可，会自动认出是哪个号并更新、重新启用。
+
+**审计接口在哪改**
+管理台「设置 → 审计接口」，保存立即生效。旁边有「测试」按钮可以检查地址通不通。
+
+**数据在哪里、怎么备份**
+全部在部署目录的 `data/` 下：`data/mysql`（账号、对话记录、设置）、`data/redis`（登录会话）。备份前先 `docker compose stop`。
+
+**查看日志 / 重启**
+
+```bash
+docker compose logs -f --tail 200 grok-share-arxuan
+docker compose restart grok-share-arxuan
+```
+
+**忘了后台密码**
+看部署目录 `.env` 里的 `ADMIN_PASSWORD`；改了之后 `docker compose up -d` 生效。没设置时后台密码就是授权码。
