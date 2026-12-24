@@ -88,7 +88,7 @@ else
   if is_tty && [ -z "${LICENSE_KEY:-}" ]; then
     echo
     echo "请填写配置（直接回车保留默认值，之后也可以编辑 .env 再重新运行本脚本）："
-    ask LICENSE_KEY "授权码 LICENSE_KEY（必填，和 gemini-share-arxuan 同一个）"
+    ask LICENSE_KEY "授权码 LICENSE_KEY（必填，和 gemini-share-arxuan 的不通用）"
     ask_secret ADMIN_PASSWORD "后台密码（可选，回车跳过 = 用授权码登录后台）"
     ask GATEWAY_PORT "对外端口"
   fi
