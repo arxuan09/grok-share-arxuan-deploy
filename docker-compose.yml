@@ -48,7 +48,7 @@ services:
       retries: 12
 
   grok-share-arxuan:
-    image: ${GROK_IMAGE:-arxuan09/grok-share-arxuan:latest}
+    image: ${GROK_IMAGE:-arxuan123/grok-share-arxuan:latest}
     container_name: grok-share-arxuan
     restart: unless-stopped
     depends_on:
