@@ -258,8 +258,8 @@ git pull
 
 ### 添加 / 批量导入
 
-- 「添加账号」：粘一个号的 Cookie，选账号类型（Free / SuperGrok / Heavy）；
-- 「批量导入」：**一行一个号**，可以统一指定类型、代理；
+- 「添加账号」：粘一个号的 Cookie 就行，账号类型会自动识别；
+- 「批量导入」：**一行一个号**，可以统一指定代理；
 - **自动去重**：已经在号池里的号（按 `x-userid` / sso 识别）只更新 Cookie 并重新启用，不会重复添加。号掉线了，重新导出 Cookie 再导入一次即可。
 
 ### 测活和额度
@@ -270,6 +270,22 @@ git pull
 - SuperGrok / Heavy 是每周总额度池，显示「周额度 剩余 xx%」，鼠标悬停可以看重置时间。
 
 用户的选车页按剩余额度显示每辆车的余量百分比。
+
+### 账号类型自动识别
+
+测活时按 grok 的订阅自动识别类型（Free / Super / Heavy），不用手选；升级、到期后下次测活会自动跟着变。
+
+- 单买的 SuperGrok 和 X 统一订阅都能认：Lite、SuperGrok、Plus（X 统一订阅的 plus / premium / super）算 Super，SuperGrok Heavy（ultra）算 Heavy；
+- 刚加进来还没测活的号显示「待识别」，过几秒点「刷新」；
+- 识别不出来时保持原来的类型，也可以在「编辑」里手动选，下次能识别时以识别结果为准。
+
+### 清理失效账号
+
+测活发现登录失效或被封的号会自动停用，并在状态下面标出「登录失效」或「已封禁」。点「清理失效」会列出这些号，确认后批量删除：
+
+- 删除后不能恢复，用户的对话记录会保留；
+- 「登录失效」的号换一串新 Cookie 还能用，想留着就取消勾选；
+- 手动停用的号不会列进来；从 1.0.0 升级上来、之前就停用的号，要先点一次「测活」才会列进来。
 
 ### 新号自动初始化
 
@@ -426,9 +442,10 @@ Authorization: Bearer <token>
 
 ```
 POST /admin/accounts/list                                     # 账号列表（含额度）
-POST /admin/accounts/import   {"text": "一行一个 Cookie", "account_type": "super"}   # 批量导入（自动去重）
+POST /admin/accounts/import   {"text": "一行一个 Cookie"}   # 批量导入（自动去重，类型自动识别）
 POST /admin/accounts/check    {"id": "..."}                  # 立即测活
 POST /admin/accounts/delete   {"id": "..."}
+POST /admin/accounts/cleanup  {"ids": ["...", "..."]}         # 批量删除其中已失效的号（启用中、手动停用的会跳过）
 POST /admin/conversations/list  {"q": "关键词", "owner": "user_id", "limit": 50, "offset": 0}
 POST /admin/conversations/get   {"id": "..."}                # 对话详情，含每条消息
 POST /admin/license/status                                    # 授权状态
@@ -451,7 +468,7 @@ POST /admin/license/status                                    # 授权状态
 反向代理没有关闭缓冲（`proxy_buffering off`）。
 
 **账号被自动停用**
-测活发现 Cookie 失效或号被封。重新登录 grok.com、导出 Cookie，用「批量导入」粘进去即可，会自动认出是哪个号并更新、重新启用。
+测活发现 Cookie 失效或号被封。重新登录 grok.com、导出 Cookie，用「批量导入」粘进去即可，会自动认出是哪个号并更新、重新启用。被封的号用「清理失效」删掉。
 
 **审计接口在哪改**
 管理台「设置 → 审计接口」，保存立即生效。旁边有「测试」按钮可以检查地址通不通。
